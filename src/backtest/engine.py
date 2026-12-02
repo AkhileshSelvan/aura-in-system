@@ -30,7 +30,7 @@ from src.backtest.models import (
 )
 from src.data.smartapi_fetcher import validate_candles
 from src.risk.indian_costs import calculate_margin_required, calculate_round_trip_cost
-from src.risk.market_config import ContractSpec, Segment, exact_decimal
+from src.risk.market_config import ContractSpec, Exchange, Segment, exact_decimal
 from src.risk.session_calendar import (
     IST,
     SessionPhase,
@@ -71,9 +71,12 @@ class _Position:
     qty: int
     entry: Decimal
     stop: Decimal
-    target: Decimal
+    target: Decimal | None  # None: hold to the session close
     margin: Decimal
     bar: Bar  # fill bar
+    raw_entry: Decimal
+    trail: Decimal | None = None
+    trailed: bool = False
 
 
 @dataclass(slots=True)
@@ -87,6 +90,7 @@ class _Book:
     last_close: Decimal = Decimal(0)
     trades_today: int = 0
     sessions: list[date] = field(default_factory=list)
+    spikes: frozenset[date] = frozenset()
 
 
 class Backtester:
@@ -97,6 +101,10 @@ class Backtester:
         books = {d.symbol: _Book(d, factory()) for d in universe}
         if not books or len(books) != len(universe):
             raise ValueError("universe must be non-empty with unique symbols")
+        if (limit := self.config.max_single_bar_jump_pct) is not None:
+            for book in books.values():
+                if book.data.exchange is Exchange.MCX:
+                    book.spikes = spike_sessions(book.data, limit)
         run = _Run(self.config, books)
         events = [
             (bar.ts, n, bar, last)
@@ -108,6 +116,23 @@ class Backtester:
         for ts, group in groupby(events, key=lambda e: e[0]):
             run.step(ts.date(), [(ordered[n], bar, last) for _, n, bar, last in group])
         return run.result()
+
+
+def spike_sessions(data: SymbolData, limit: Decimal) -> frozenset[date]:
+    """Sessions with a 5m bar whose range, with the previous same-session close, exceeds limit.
+
+    Overnight gaps never count. Uses the whole session, so it is an ex-post data filter.
+    """
+    out: set[date] = set()
+    prev: Bar | None = None
+    for bar, _ in _session_bars(data):
+        levels = [bar.high, bar.low]
+        if prev is not None and prev.ts.date() == bar.ts.date():
+            levels.append(prev.close)
+        if to_decimal(max(levels)) > to_decimal(min(levels)) * (1 + limit):
+            out.add(bar.ts.date())
+        prev = bar
+    return frozenset(out)
 
 
 def _session_bars(data: SymbolData) -> list[tuple[Bar, bool]]:
@@ -167,6 +192,8 @@ class _Run:
         spec, config = book.data.spec, self.config
         if (
             self.halted
+            or book.day in book.spikes
+            or (signal.valid_until is not None and bar.ts > signal.valid_until)
             or book.trades_today >= book.strategy.max_trades_per_day
             or session_phase(book.data.exchange, bar.ts) is not SessionPhase.ENTRY_OPEN
         ):
@@ -182,14 +209,19 @@ class _Run:
         if qty < 1:
             return
         stop = entry - sign * _to_tick(signal.stop_distance, spec, ROUND_CEILING)
+        target: Decimal | None = None
         if signal.target_distance is not None:
             target = entry + sign * _to_tick(signal.target_distance, spec, ROUND_CEILING)
-        else:
-            assert signal.target_price is not None
+        elif signal.target_price is not None:
             away = ROUND_CEILING if sign > 0 else ROUND_FLOOR
             target = _to_tick(signal.target_price, spec, away)
         margin = calculate_margin_required(entry, qty, spec)
-        book.position = _Position(signal.side, qty, entry, stop, target, margin, bar)
+        trail = signal.trail_distance
+        if trail is not None:
+            trail = _to_tick(trail, spec, ROUND_CEILING)
+        book.position = _Position(
+            signal.side, qty, entry, stop, target, margin, bar, raw, trail
+        )
         book.trades_today += 1
 
     def _exits(self, book: _Book, bar: Bar, last: bool) -> None:
@@ -202,8 +234,8 @@ class _Run:
         # the stop is tested first, so a bar spanning both levels is always a loss
         if low <= pos.stop if long else high >= pos.stop:
             gapped = min(open_, pos.stop) if long else max(open_, pos.stop)
-            self._close(book, bar, gapped, ExitReason.STOP)
-        elif high >= pos.target if long else low <= pos.target:
+            self._close(book, bar, gapped, ExitReason.TRAIL if pos.trailed else ExitReason.STOP)
+        elif pos.target is not None and (high >= pos.target if long else low <= pos.target):
             price = pos.target
             if bar is pos.bar and (open_ >= price if long else open_ <= price):
                 price = open_  # entry gapped past the target: no better price was on offer
@@ -212,6 +244,11 @@ class _Run:
             self._close(book, bar, to_decimal(bar.close), ExitReason.SQUARE_OFF)
         elif last:
             self._close(book, bar, to_decimal(bar.close), ExitReason.SESSION_END)
+        elif pos.trail is not None:
+            # ratchet only after the bar completes: binding from the next bar, never loosened
+            level = high - pos.trail if long else low + pos.trail
+            if level > pos.stop if long else level < pos.stop:
+                pos.stop, pos.trailed = level, True
 
     def _close(self, book: _Book, bar: Bar, raw: Decimal, reason: ExitReason) -> None:
         pos, spec = book.position, book.data.spec
@@ -222,9 +259,11 @@ class _Run:
         cost = calculate_round_trip_cost(
             spec.segment, self.config.broker, buy, sell, pos.qty, spec
         )
+        with exact_decimal():
+            zero = (raw - pos.raw_entry) * pos.side.sign * pos.qty * spec.rupee_per_point
         self.trades.append(
             Trade(book.data.symbol, pos.side, pos.qty, pos.bar.ts, bar.end, pos.entry, price,
-                  pos.margin, reason, cost)
+                  pos.margin, reason, cost, pos.raw_entry, raw, zero)
         )
         with exact_decimal():
             self.day_realised += cost.net_pnl
@@ -252,4 +291,5 @@ class _Run:
             tuple(self.curve),
             tuple(self.breaker_days),
             self.config.starting_equity,
+            {s: tuple(sorted(b.spikes)) for s, b in self.books.items()},
         )

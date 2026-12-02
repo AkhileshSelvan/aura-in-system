@@ -32,6 +32,7 @@ class Side(StrEnum):
 
 class ExitReason(StrEnum):
     STOP = "STOP"
+    TRAIL = "TRAIL"  # stopped after the trailing stop had ratcheted
     TARGET = "TARGET"
     SQUARE_OFF = "SQUARE_OFF"
     SESSION_END = "SESSION_END"  # data ended before square-off (half day or missing bars)
@@ -53,19 +54,42 @@ class Bar:
 
 @dataclass(frozen=True, slots=True)
 class Signal:
-    """Decided at a bar's close. Distances are measured from the eventual fill price."""
+    """Decided at a bar's close. Distances are measured from the eventual fill price.
+
+    Exactly one profit rule: a fixed target, or ``hold_to_close`` (no TP; run until stopped or
+    squared off). ``trail_atr_mult`` x ``atr`` (frozen at the signal) optionally trails the best
+    price since the fill, alongside either rule.
+    """
 
     side: Side
     stop_distance: Decimal
     target_distance: Decimal | None = None
     target_price: Decimal | None = None
+    hold_to_close: bool = False
+    trail_atr_mult: Decimal | None = None
+    atr: Decimal | None = None
+    valid_until: datetime | None = None  # latest fill-bar open; later fills are cancelled
 
     def __post_init__(self) -> None:
         require_decimal("stop_distance", self.stop_distance)
-        if (self.target_distance is None) == (self.target_price is None):
-            raise ValueError("exactly one of target_distance / target_price is required")
-        target = self.target_price if self.target_distance is None else self.target_distance
-        require_decimal("target", target)
+        targets = [t for t in (self.target_distance, self.target_price) if t is not None]
+        if len(targets) + self.hold_to_close != 1:
+            raise ValueError(
+                "exactly one of target_distance / target_price / hold_to_close is required"
+            )
+        for target in targets:
+            require_decimal("target", target)
+        if (self.trail_atr_mult is None) != (self.atr is None):
+            raise ValueError("trail_atr_mult and atr go together")
+        if self.trail_atr_mult is not None:
+            require_decimal("trail_atr_mult", self.trail_atr_mult)
+            require_decimal("atr", self.atr)
+
+    @property
+    def trail_distance(self) -> Decimal | None:
+        if self.trail_atr_mult is None or self.atr is None:
+            return None
+        return self.trail_atr_mult * self.atr
 
 
 class IntradayStrategy(Protocol):
@@ -97,12 +121,17 @@ class BacktestConfig:
     futures_lots: int = 1
     slippage_bps: Decimal = Decimal(3)  # NSE equities
     slippage_ticks: Decimal = Decimal(2)  # futures
+    # MCX only. Ex-post data-quality exclusion: no entries in a session containing a 5m bar that
+    # jumps more than this fraction. The session is judged whole, so this is NOT a live rule.
+    max_single_bar_jump_pct: Decimal | None = None
 
     def __post_init__(self) -> None:
         for name in ("starting_equity", "daily_loss_percent", "equity_notional"):
             require_decimal(name, getattr(self, name))
         for name in ("slippage_bps", "slippage_ticks"):
             require_decimal(name, getattr(self, name), positive=False)
+        if self.max_single_bar_jump_pct is not None:
+            require_decimal("max_single_bar_jump_pct", self.max_single_bar_jump_pct)
         if self.futures_lots < 1:
             raise ValueError("futures_lots must be >= 1")
 
@@ -124,6 +153,13 @@ class Trade:
     margin: Decimal
     reason: ExitReason
     cost: RoundTripCost
+    raw_entry: Decimal  # before slippage
+    raw_exit: Decimal
+    zero_cost_pnl: Decimal  # same fills and size: no slippage, no charges
+
+    @property
+    def slippage(self) -> Decimal:
+        return self.zero_cost_pnl - self.gross
 
     @property
     def gross(self) -> Decimal:
@@ -145,3 +181,4 @@ class BacktestResult:
     equity_curve: tuple[tuple[datetime, Decimal], ...]
     breaker_days: tuple[date, ...]
     starting_equity: Decimal
+    spike_sessions: dict[str, tuple[date, ...]]  # sessions excluded by the jump guard
