@@ -261,31 +261,60 @@ class TrendDonchian:
 class OpeningHour:
     ret: float  # 10:15 price over the 09:15 open, minus one
     vwap_side: int  # sign of 10:15 price minus session VWAP
+    # first-hour volume over the median of the symbol's previous 20 complete first hours
+    rel_volume: float | None = None
 
 
-def rank_sides(hours: dict[int, OpeningHour]) -> dict[int, Side]:
-    """Long the strongest / short the weakest, if also beyond the basket mean and VWAP."""
+@dataclass(frozen=True, slots=True)
+class RsRules:
+    """Structural choices; the defaults are the Stage 4A hypothesis."""
+
+    picks: int = 1  # strongest and weakest names considered
+    sides: frozenset[Side] = frozenset(Side)
+    min_excess: float | None = None  # |first-hour return - basket mean|
+    min_rel_volume: float | None = None
+
+
+STAGE_4A = RsRules()
+
+
+def rank_sides(hours: dict[int, OpeningHour], rules: RsRules = STAGE_4A) -> dict[int, Side]:
+    """Long the strongest / short the weakest, if also beyond the basket mean and VWAP.
+
+    A pick failing any condition is dropped, never replaced by the next-ranked name.
+    """
     mean = fmean(h.ret for h in hours.values())
     order = sorted(hours, key=lambda k: (hours[k].ret, k))
-    weak, strong = order[0], order[-1]
+
+    def catalyst(h: OpeningHour) -> bool:
+        if rules.min_excess is not None and abs(h.ret - mean) < rules.min_excess:
+            return False
+        return rules.min_rel_volume is None or (
+            h.rel_volume is not None and h.rel_volume >= rules.min_rel_volume
+        )
+
     sides: dict[int, Side] = {}
-    if hours[strong].ret > mean and hours[strong].vwap_side > 0:
-        sides[strong] = Side.LONG
-    if hours[weak].ret < mean and hours[weak].vwap_side < 0:
-        sides[weak] = Side.SHORT
-    return sides
+    for k in order[-rules.picks:]:
+        if hours[k].ret > mean and hours[k].vwap_side > 0 and catalyst(hours[k]):
+            sides[k] = Side.LONG
+    for k in order[:rules.picks]:
+        if hours[k].ret < mean and hours[k].vwap_side < 0 and catalyst(hours[k]):
+            sides[k] = Side.SHORT
+    return {k: side for k, side in sides.items() if side in rules.sides}
 
 
 class RankBoard:
-    """Shared by one run's five strategies. Each posts at the close of its 10:10 bar; the rank is
-    first read at 10:30, after every symbol's 10:15 state is known, and needs all five."""
+    """Shared by one run's strategies. Each posts at the close of its 10:10 bar; the rank is first
+    read at 10:30, after every symbol's 10:15 state is known, and needs 90% of the basket rounded
+    up: all five of the Stage 4A basket, 18 of 20."""
 
-    SIZE = 5
-
-    def __init__(self) -> None:
+    def __init__(self, size: int = 5, rules: RsRules = STAGE_4A) -> None:
+        self.quorum = (9 * size + 9) // 10
+        self.rules = rules
         self.members = 0
         self._day: date | None = None
         self._hours: dict[int, OpeningHour] = {}
+        self._ranked: dict[int, Side] | None = None
 
     def join(self) -> int:
         self.members += 1
@@ -294,12 +323,14 @@ class RankBoard:
     def post(self, day: date, member: int, hour: OpeningHour) -> None:
         if day != self._day:
             self._day, self._hours = day, {}
-        self._hours[member] = hour
+        self._hours[member], self._ranked = hour, None
 
     def side(self, day: date, member: int) -> Side | None:
-        if day != self._day or len(self._hours) != self.SIZE:
+        if day != self._day or len(self._hours) < self.quorum:
             return None
-        return rank_sides(self._hours).get(member)
+        if self._ranked is None:  # everyone has posted by the first read
+            self._ranked = rank_sides(self._hours, self.rules)
+        return self._ranked.get(member)
 
 
 class RsMomentum:
@@ -307,19 +338,20 @@ class RsMomentum:
 
     max_trades_per_day = 1
     RANK_AT, WINDOW_END = time(10, 15), time(13, 30)
-    HOUR_BARS = 12
+    HOUR_BARS, VOLUME_SESSIONS = 12, 20
     STOP_ATR, TRAIL_ATR = 2.0, 2.5
 
     def __init__(self, board: RankBoard) -> None:
         self.board, self.member = board, board.join()
         self.resampler, self.atr, self.vwap = Resampler15(), Atr(), SessionVwap()
+        self._volumes: deque[float] = deque(maxlen=self.VOLUME_SESSIONS)
 
     def start_session(self, session: date, times: SessionTimes) -> None:
         for part in (self.resampler, self.atr, self.vwap):
             part.start_session()
         self._session = session
         self._count = 0
-        self._open = 0.0
+        self._open = self._volume = 0.0
         self._high, self._low = float("-inf"), float("inf")
         self._prev: float | None = None
         self._until = datetime.combine(session, self.WINDOW_END, IST)
@@ -330,17 +362,24 @@ class RsMomentum:
             if self._count == 0:
                 self._open = bar.open
             self._count += 1
+            self._volume += bar.volume
             self._high, self._low = max(self._high, bar.high), min(self._low, bar.low)
-            # a missing bar leaves the count short: the symbol, hence the basket, is not ranked
+            # a missing bar leaves the count short: the symbol is not ranked that day
             if self._count == self.HOUR_BARS and bar.end.time() == self.RANK_AT:
                 vwap = self.vwap.value if self.vwap.value is not None else bar.close
                 side = (bar.close > vwap) - (bar.close < vwap)
-                hour = OpeningHour(bar.close / self._open - 1, side)
+                hour = OpeningHour(bar.close / self._open - 1, side, self._rel_volume())
                 self.board.post(self._session, self.member, hour)
         signal = None
         for b in self.resampler.update(bar):
             signal = self._on_15m(b, fresh=b.ts + BUCKET == bar.end)
         return signal
+
+    def _rel_volume(self) -> float | None:
+        """Against previous sessions only; today joins the history after being judged."""
+        typical = median(self._volumes) if len(self._volumes) == self.VOLUME_SESSIONS else 0.0
+        self._volumes.append(self._volume)
+        return self._volume / typical if typical > 0 else None
 
     def _on_15m(self, b: Bar, *, fresh: bool) -> Signal | None:
         self.atr.update(b)
@@ -360,9 +399,9 @@ class RsMomentum:
         return None
 
 
-def rs_momentum_factory() -> StrategyFactory:
+def rs_momentum_factory(size: int = 5, rules: RsRules = STAGE_4A) -> StrategyFactory:
     """A factory whose instances share one fresh board; call it once per backtest run."""
-    board = RankBoard()
+    board = RankBoard(size, rules)
     return lambda: RsMomentum(board)
 
 

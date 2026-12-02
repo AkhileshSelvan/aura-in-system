@@ -1,4 +1,8 @@
-"""Download Angel One history: --smoke-test (15 days, nothing stored) or --full (+ seal)."""
+"""Download Angel One history.
+
+--smoke-test: 15 days, nothing stored. --full: everything, then seal. --append-nse: only the NSE
+symbols missing from the sealed vault, split at its locked NSE cutoff.
+"""
 
 from __future__ import annotations
 
@@ -17,13 +21,21 @@ from src.data.common import DATA_DIR, DataPipelineError, ist_now
 from src.data.scrip_master import (
     MCX_FUTURES,
     NSE_EQUITIES,
+    NSE_UNIVERSE,
     Instrument,
     download_scrip_master,
     load_scrip_master,
     resolve_universe,
 )
 from src.data.smartapi_fetcher import Interval, SmartApiFetcher, load_credentials, save_raw
-from src.data.vault import ensure_unsealed, seal_vault, sha256_file
+from src.data.vault import (
+    append_vault,
+    ensure_unsealed,
+    seal_vault,
+    sha256_file,
+    verified_manifest,
+)
+from src.risk.market_config import Exchange
 from src.risk.session_calendar import IST
 
 SMOKE_DAYS = 15
@@ -72,16 +84,47 @@ def full(interval: Interval, start: date) -> int:
     return 0
 
 
+def append_nse(start: date) -> int:
+    interval = Interval.FIVE_MINUTE
+    files = verified_manifest(DATA_DIR)["files"]  # fails closed before any login or download
+    missing = [
+        s for s in NSE_UNIVERSE
+        if f"{Exchange.NSE.value}_{s}_{interval.value}.parquet" not in files
+    ]
+    if not missing:
+        print("nothing to append: every NSE symbol is already sealed")
+        return 0
+    fetcher = SmartApiFetcher(load_credentials())
+    fetcher.authenticate()
+    paths: list[Path] = []
+    for instrument in _universe([], missing):
+        frame = fetcher.fetch(
+            instrument, interval, datetime.combine(start, time(0), IST), ist_now()
+        )
+        _report(instrument, frame)
+        paths.append(save_raw(frame, instrument, interval, DATA_DIR))
+    manifest = append_vault(paths, DATA_DIR)  # also deletes data/raw
+    cutoff = json.loads(manifest.read_text("utf-8"))["segment_cutoffs"][Exchange.NSE.value]
+    print(f"NSE cutoff {cutoff} (locked); appended {len(paths)} symbols")
+    print(f"sealed {manifest.relative_to(DATA_DIR.parent)} sha256={sha256_file(manifest)}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--smoke-test", action="store_true")
     mode.add_argument("--full", action="store_true")
+    mode.add_argument("--append-nse", action="store_true")
     parser.add_argument("--interval", type=Interval, choices=list(Interval),
                         default=Interval.FIVE_MINUTE)
     parser.add_argument("--start", type=date.fromisoformat, default=date(2015, 1, 1))
     args = parser.parse_args(argv)
+    if args.append_nse and args.interval is not Interval.FIVE_MINUTE:
+        parser.error("--append-nse only supports the sealed FIVE_MINUTE interval")
     try:
+        if args.append_nse:
+            return append_nse(args.start)
         return smoke_test() if args.smoke_test else full(args.interval, args.start)
     except DataPipelineError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
