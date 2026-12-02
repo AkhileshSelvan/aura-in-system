@@ -3,10 +3,13 @@
 brokers:
   angel_one:
     NSE_EQUITY_INTRADAY: {flat: "20", percent: "0.1", minimum: "5"}
+    # dp_sell: depository charge per ISIN debit before 18% GST
+    NSE_EQUITY_DELIVERY: {flat: "20", percent: "0.1", minimum: "5", dp_sell: "20"}
     NSE_FUTURES: {flat: "20"}
     MCX_FUTURES_NON_AGRI: {flat: "20"}
   zerodha:
     NSE_EQUITY_INTRADAY: {flat: "20", percent: "0.03"}
+    NSE_EQUITY_DELIVERY: {flat: "0", dp_sell: "13"}  # Rs 15.34 with GST
     NSE_FUTURES: {flat: "20", percent: "0.03"}
     MCX_FUTURES_NON_AGRI: {flat: "20", percent: "0.03"}
 
@@ -21,6 +24,14 @@ statutory:
     ipft_percent: "0.0000001"  # Rs 0.01/crore, NSE/FA/73061, from 1 Mar 2026
     sebi_percent: "0.0001"
     stamp_buy_percent: "0.003"
+    gst_percent: "18"
+  NSE_EQUITY_DELIVERY:
+    stt_ctt_buy_percent: "0.1"
+    stt_ctt_sell_percent: "0.1"
+    exchange_txn_percent: "0.0030699"
+    ipft_percent: "0.0000001"  # Rs 0.01/crore, NSE/FA/73061, from 1 Mar 2026
+    sebi_percent: "0.0001"
+    stamp_buy_percent: "0.015"
     gst_percent: "18"
   NSE_FUTURES:
     stt_ctt_sell_percent: "0.05"
@@ -43,3 +54,4 @@ instruments:
   CRUDEOILM: {segment: MCX_FUTURES_NON_AGRI, lot_size: "10", quote_unit: "1", tick_size: "1", rupee_per_point: "10", margin_pct: "0.3425"}
   SILVERMIC: {segment: MCX_FUTURES_NON_AGRI, lot_size: "1", quote_unit: "1", tick_size: "1", rupee_per_point: "1", margin_pct: "0.1725"}
   NSE_EQ_GENERIC: {segment: NSE_EQUITY_INTRADAY, lot_size: "1", quote_unit: "1", tick_size: "0.05", rupee_per_point: "1", margin_pct: "0.20"}
+  NSE_EQ_DELIVERY: {segment: NSE_EQUITY_DELIVERY, lot_size: "1", quote_unit: "1", tick_size: "0.05", rupee_per_point: "1", margin_pct: "1"}

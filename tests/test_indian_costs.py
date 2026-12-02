@@ -8,6 +8,7 @@ import pytest
 
 from src.risk.indian_costs import (
     RoundTripCost,
+    calculate_leg_cost,
     calculate_margin_required,
     calculate_round_trip_cost,
     round_stt_ctt,
@@ -59,7 +60,7 @@ def test_contract_note(
         expected = ZERODHA_CRUDE
     result = cost(spec, broker, buy, sell, qty)
     values = [getattr(result, f.name) for f in fields(result)]
-    assert values == [D(x) for x in expected.split()]
+    assert values == [*(D(x) for x in expected.split()), D(0)]  # no DP charge
     assert all(isinstance(v, Decimal) for v in values)
 
 
@@ -195,6 +196,41 @@ def test_precision_loss_raises_and_ambient_context_is_ignored() -> None:
     with localcontext() as ctx:
         ctx.prec = 4
         assert cost(EQ, "zerodha", "1000", "1010", 100) == expected
+
+
+CNC = INST["NSE_EQ_DELIVERY"]
+
+# brokerage, stt, txn, ipft, sebi, stamp, dp, gst, total on a Rs 1,00,000 CNC round trip
+CNC_NOTES = {
+    "angel_one": "40 200 6.1398 0.0002 0.2 15 20 11.9412 293.2812",
+    "zerodha": "0 200 6.1398 0.0002 0.2 15 13 3.4812 237.8212",
+}
+
+
+@pytest.mark.parametrize("broker", CNC_NOTES)
+def test_cnc_delivery_one_lakh_round_trip(broker: str) -> None:
+    r = cost(CNC, broker, "1000", "1000", 100)
+    assert [r.brokerage, r.stt_ctt, r.exchange_txn, r.ipft, r.sebi_fee, r.stamp_duty,
+            r.dp_charge, r.gst, r.total_charges] == [D(x) for x in CNC_NOTES[broker].split()]
+    assert r.net_pnl == -r.total_charges
+
+
+def test_cnc_dp_is_sell_only_and_grossed_up() -> None:
+    for broker, with_gst in (("angel_one", "23.60"), ("zerodha", "15.34")):
+        buy = calculate_leg_cost(CNC.segment, broker, D(100000), is_buy=True)
+        sell = calculate_leg_cost(CNC.segment, broker, D(100000), is_buy=False)
+        assert buy.dp_charge == 0 and buy.stt_ctt == sell.stt_ctt == 100
+        assert (buy.stamp_duty, sell.stamp_duty) == (D(15), D(0))
+        assert sell.dp_charge * D("1.18") == D(with_gst)
+
+
+@pytest.mark.parametrize(
+    ("value", "brokerage"), [("1000", "5"), ("5000", "5"), ("12000", "12"), ("50000", "20")]
+)
+def test_cnc_brokerage_bounds(value: str, brokerage: str) -> None:
+    leg = calculate_leg_cost(CNC.segment, "angel_one", D(value), is_buy=True)
+    assert leg.brokerage == D(brokerage)
+    assert calculate_leg_cost(CNC.segment, "zerodha", D(value), is_buy=True).brokerage == 0
 
 
 def test_immutable() -> None:

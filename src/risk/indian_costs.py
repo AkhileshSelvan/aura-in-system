@@ -5,7 +5,7 @@ Assumes one executed order per leg. All other charges are kept unrounded.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, Inexact, localcontext
 
 from src.risk.market_config import (
@@ -34,6 +34,26 @@ class RoundTripCost:
     total_charges: Decimal
     net_pnl: Decimal
     breakeven_points: Decimal
+    dp_charge: Decimal = Decimal(0)
+
+
+@dataclass(frozen=True, slots=True)
+class LegCost:
+    """Charges on one executed order."""
+
+    brokerage: Decimal
+    stt_ctt: Decimal
+    exchange_txn: Decimal
+    ipft: Decimal
+    sebi_fee: Decimal
+    stamp_duty: Decimal
+    dp_charge: Decimal
+    gst: Decimal
+
+    @property
+    def total(self) -> Decimal:
+        with exact_decimal():
+            return sum((getattr(self, f.name) for f in fields(self)), Decimal(0))
 
 
 def _lots(qty_lots: object) -> Decimal:
@@ -57,6 +77,34 @@ def round_stt_ctt(amount: Decimal) -> Decimal:
     return amount.to_integral_value(rounding=ROUND_HALF_UP)
 
 
+def calculate_leg_cost(
+    segment: Segment | str, broker: Broker | str, order_value: Decimal, *, is_buy: bool
+) -> LegCost:
+    """One order's charges. STT/CTT is rounded per order; a delivery sell is one DP debit."""
+    seg, brk = Segment(segment), Broker(broker)
+    require_decimal("order_value", order_value)
+    config = load_market_config()
+    rates, rule = config.statutory[seg], config.brokers[brk, seg]
+    stt_rate = rates.stt_ctt_buy_percent if is_buy else rates.stt_ctt_sell_percent
+    with exact_decimal():
+        brokerage = _leg_brokerage(rule, order_value)
+        txn = order_value * rates.exchange_txn_percent * _PERCENT
+        ipft = order_value * rates.ipft_percent * _PERCENT
+        sebi = order_value * rates.sebi_percent * _PERCENT
+        dp = Decimal(0) if is_buy else rule.dp_sell
+        return LegCost(
+            brokerage=brokerage,
+            stt_ctt=round_stt_ctt(order_value * stt_rate * _PERCENT),
+            exchange_txn=txn,
+            ipft=ipft,
+            sebi_fee=sebi,
+            stamp_duty=(order_value * rates.stamp_buy_percent * _PERCENT if is_buy
+                        else Decimal(0)),
+            dp_charge=dp,
+            gst=(brokerage + txn + ipft + sebi + dp) * rates.gst_percent * _PERCENT,
+        )
+
+
 def calculate_round_trip_cost(
     segment: Segment | str,
     broker: Broker | str,
@@ -71,33 +119,34 @@ def calculate_round_trip_cost(
     require_decimal("buy_price", buy_price)
     require_decimal("sell_price", sell_price)
     qty = _lots(qty_lots)
-    config = load_market_config()
-    rates, rule = config.statutory[seg], config.brokers[brk, seg]
-
     with exact_decimal():
         rupees_per_point = contract_spec.rupee_per_point * qty
         buy_value = buy_price * rupees_per_point
         sell_value = sell_price * rupees_per_point
-        turnover = buy_value + sell_value
         gross = sell_value - buy_value
-        brokerage = _leg_brokerage(rule, buy_value) + _leg_brokerage(rule, sell_value)
-        stt_ctt = round_stt_ctt(sell_value * rates.stt_ctt_sell_percent * _PERCENT)
-        txn = turnover * rates.exchange_txn_percent * _PERCENT
-        ipft = turnover * rates.ipft_percent * _PERCENT
-        sebi = turnover * rates.sebi_percent * _PERCENT
-        stamp = buy_value * rates.stamp_buy_percent * _PERCENT
-        gst = (brokerage + txn + ipft + sebi) * rates.gst_percent * _PERCENT
-        total = brokerage + stt_ctt + txn + ipft + sebi + stamp + gst
+        buy = calculate_leg_cost(seg, brk, buy_value, is_buy=True)
+        sell = calculate_leg_cost(seg, brk, sell_value, is_buy=False)
+        total = buy.total + sell.total
         net = gross - total
         # Division may not terminate: round up so breakeven is never understated.
         with localcontext() as ctx:
             ctx.traps[Inexact] = False
             ctx.rounding = ROUND_CEILING
             breakeven = total / rupees_per_point
-
-    return RoundTripCost(
-        gross, brokerage, stt_ctt, txn, ipft, sebi, stamp, gst, total, net, breakeven
-    )
+        return RoundTripCost(
+            gross_pnl=gross,
+            brokerage=buy.brokerage + sell.brokerage,
+            stt_ctt=buy.stt_ctt + sell.stt_ctt,
+            exchange_txn=buy.exchange_txn + sell.exchange_txn,
+            ipft=buy.ipft + sell.ipft,
+            sebi_fee=buy.sebi_fee + sell.sebi_fee,
+            stamp_duty=buy.stamp_duty + sell.stamp_duty,
+            gst=buy.gst + sell.gst,
+            total_charges=total,
+            net_pnl=net,
+            breakeven_points=breakeven,
+            dp_charge=buy.dp_charge + sell.dp_charge,
+        )
 
 
 def calculate_margin_required(

@@ -35,6 +35,7 @@ class Exchange(StrEnum):
 
 class Segment(StrEnum):
     NSE_EQUITY_INTRADAY = "NSE_EQUITY_INTRADAY"
+    NSE_EQUITY_DELIVERY = "NSE_EQUITY_DELIVERY"
     NSE_FUTURES = "NSE_FUTURES"
     MCX_FUTURES_NON_AGRI = "MCX_FUTURES_NON_AGRI"
 
@@ -106,6 +107,7 @@ class StatutoryRates:
     sebi_percent: Decimal
     stamp_buy_percent: Decimal
     gst_percent: Decimal
+    stt_ctt_buy_percent: Decimal = ZERO  # delivery only
 
     def __post_init__(self) -> None:
         for f in fields(self):
@@ -117,10 +119,12 @@ class BrokerageRule:
     flat: Decimal
     percent: Decimal | None = None
     minimum: Decimal = ZERO
+    dp_sell: Decimal = ZERO  # per ISIN debit, before GST
 
     def __post_init__(self) -> None:
-        require_decimal("flat", self.flat)
+        require_decimal("flat", self.flat, positive=False)
         require_decimal("minimum", self.minimum, positive=False)
+        require_decimal("dp_sell", self.dp_sell, positive=False)
         if self.percent is not None:
             require_decimal("percent", self.percent)
         if self.minimum > self.flat:
