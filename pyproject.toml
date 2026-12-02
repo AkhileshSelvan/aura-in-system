@@ -15,7 +15,8 @@ strict = true
 explicit_package_bases = true
 
 [[tool.mypy.overrides]]
-module = ["pandas", "pandas.*", "requests", "requests.*"]
+module = ["pandas", "pandas.*", "requests", "requests.*", "lightgbm", "lightgbm.*",
+    "sklearn", "sklearn.*"]
 ignore_missing_imports = true
 
 [tool.ruff]
