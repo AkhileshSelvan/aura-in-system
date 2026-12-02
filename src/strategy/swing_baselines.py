@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import date
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 
 import numpy as np
 import pandas as pd
@@ -160,6 +160,89 @@ class DonchianBreakout(_Base):
         return Orders(entries=[self._entry(s, day, "2.5", True) for _, s in ranked[:free]])
 
 
+def _zscores(values: Mapping[str, float]) -> dict[str, float]:
+    if not values:
+        return {}
+    array = np.array(list(values.values()))
+    spread = float(array.std())
+    if spread == 0:
+        return dict.fromkeys(values, 0.0)
+    return {s: (v - float(array.mean())) / spread for s, v in values.items()}
+
+
+def _vol_adjusted(n: int) -> Callable[[pd.DataFrame], pd.Series]:
+    def make(f: pd.DataFrame) -> pd.Series:
+        vol = f["close"].pct_change().rolling(n).std()
+        return f["close"].pct_change(n) / vol.where(vol > 1e-12)
+
+    return make
+
+
+class MonthlyMomentum(_Base):
+    """Decides at the calendar month's last session close; always fully invested."""
+
+    name = "nse_monthly_mom_6m12m"
+    max_slots = 6
+    keep_rank = 9
+    # floored so six weights never exceed 1
+    weight = (Decimal(1) / 6).quantize(Decimal("1e-10"), ROUND_FLOOR)
+
+    def __init__(self, frames: Frames) -> None:
+        super().__init__(frames)
+        self.mom = [_table(frames, _vol_adjusted(n)) for n in (126, 252)]
+
+    def scores(self, day: date) -> dict[str, float]:
+        """Mean of the two cross-sectional z-scores over the stocks that have both."""
+        ready = [s for s in self.symbols if all(day in t[s] for t in self.mom)]
+        short, long = (_zscores({s: t[s][day] for s in ready}) for t in self.mom)
+        return {s: (short[s] + long[s]) / 2 for s in ready}
+
+    def eligible(self, symbol: str, day: date) -> bool:
+        return True
+
+    def slots(self, day: date) -> int:
+        return self.max_slots
+
+    def on_close(self, session: Session, holdings: Mapping[str, Holding]) -> Orders:
+        day, following = session.day, session.next_day
+        if following is None or (following.year, following.month) == (day.year, day.month):
+            return Orders()
+        score = self.scores(day)
+        if not score:
+            return Orders()
+        ranked = sorted((s for s in score if self.eligible(s, day)), key=lambda s: (-score[s], s))
+        # a holding without a bar today cannot be judged, so it is kept
+        kept = [s for s in sorted(holdings) if day not in self.close[s]]
+        kept += [s for s in ranked[:self.keep_rank] if s in holdings]
+        kept = kept[:self.max_slots]
+        fresh = [s for s in ranked if s not in kept][:self.max_slots - len(kept)]
+        order = {s: i for i, s in enumerate(ranked)}
+        chosen = sorted(kept + fresh, key=lambda s: order.get(s, -1))[:self.slots(day)]
+        return Orders(weights=dict.fromkeys(chosen, self.weight))
+
+
+class MonthlyMomentumRegime(MonthlyMomentum):
+    """Adds a stock trend filter and halves the book while the basket is below its SMA(200)."""
+
+    name = "nse_monthly_mom_regime"
+    risk_off_slots = 3
+
+    def __init__(self, frames: Frames) -> None:
+        super().__init__(frames)
+        self.sma150 = _table(frames, _sma(150))
+        # daily-rebalanced equal-weight index of the stocks trading that day
+        returns = pd.DataFrame({s: f["close"].pct_change() for s, f in frames.items()})
+        index = (1 + returns.sort_index().mean(axis=1).fillna(0.0)).cumprod()
+        below = index < index.rolling(200).mean()
+        self.risk_off: dict[date, bool] = {d: bool(v) for d, v in below.items()}
+
+    def eligible(self, symbol: str, day: date) -> bool:
+        return _above(self.close, self.sma150, symbol, day)
+
+    def slots(self, day: date) -> int:
+        return self.risk_off_slots if self.risk_off[day] else self.max_slots
+
+
 class EqualWeightHold(_Base):
     """Passive benchmark: buy everything, rebalance to equal weight each calendar quarter."""
 
@@ -183,4 +266,7 @@ class EqualWeightHold(_Base):
 
 STRATEGIES: dict[str, Callable[[Frames], SwingStrategy]] = {
     c.name: c for c in (Rsi2Pullback, MomentumRotation, DonchianBreakout)
+}
+MONTHLY_STRATEGIES: dict[str, Callable[[Frames], SwingStrategy]] = {
+    c.name: c for c in (MonthlyMomentum, MonthlyMomentumRegime)
 }

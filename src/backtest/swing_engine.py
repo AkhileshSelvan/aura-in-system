@@ -4,11 +4,13 @@ Each session: (1) a stop at or above the open sells there; (2) at 09:20, orders 
 previous close fill, sells before buys (sale proceeds fund same-morning buys); (3) the daily low
 tests every stop; (4) the book is marked at the close; (5) the strategy decides. No step can see a
 later one. The entry day's low may predate the 09:20 fill: pessimistic by design. No leverage, no
-shorting: a buy is cut to the cash that covers its value and charges.
+shorting: a buy is cut to the cash that covers its value and charges. Cash carried into a session
+earns ``cash_annual_yield / 252`` before anything trades (0 by default).
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -30,6 +32,10 @@ ZERO, ONE = Decimal(0), Decimal(1)
 FILL_QUANTUM = Decimal("0.0001")  # back-adjusted prices have no exchange tick
 BPS = Decimal(10000)
 DAYS_PER_YEAR = Decimal("365.25")
+STCG_RATE, LTCG_RATE = Decimal("0.20"), Decimal("0.125")
+LTCG_EXEMPTION = Decimal(125000)  # per financial year
+LONG_TERM_DAYS = 365  # calendar days; a gain is long term only when held for more
+LOSS_CARRY_YEARS = 8
 
 
 class SwingExit(StrEnum):
@@ -94,10 +100,12 @@ class SwingConfig:
     starting_equity: Decimal = Decimal(500000)
     slippage_bps: Decimal = Decimal(5)
     broker: Broker = Broker.ANGEL_ONE
+    cash_annual_yield: Decimal = ZERO  # liquid ETF / T-bill parking, e.g. 0.06
 
     def __post_init__(self) -> None:
         require_decimal("starting_equity", self.starting_equity)
         require_decimal("slippage_bps", self.slippage_bps, positive=False)
+        require_decimal("cash_annual_yield", self.cash_annual_yield, positive=False)
         if self.slippage_bps >= BPS:
             raise ValueError("slippage_bps must be < 10000")
 
@@ -142,6 +150,7 @@ class SwingResult:
     curve: list[tuple[date, Decimal]]  # closing equity; the first is the starting equity
     exposure: list[Decimal]  # invested fraction at each close after the first
     max_positions: int
+    interest: Decimal = ZERO  # earned on idle cash
 
 
 @dataclass(slots=True)
@@ -222,7 +231,7 @@ class SwingBacktester:
             run.step(session)
         run.finish(live[-1])
         return SwingResult(strategy.name, self.config, run.trades, run.fills, run.curve,
-                           run.exposure, run.max_positions)
+                           run.exposure, run.max_positions, run.interest)
 
 
 class _Run:
@@ -237,12 +246,16 @@ class _Run:
         self.curve: list[tuple[date, Decimal]] = []
         self.exposure: list[Decimal] = []
         self.max_positions = 0
+        self.interest = ZERO
 
     def begin(self, session: Session) -> None:
         self.curve.append((session.day, self.equity))
         self._decide(session)
 
     def step(self, session: Session) -> None:
+        accrued = self.cash * self.config.cash_annual_yield / TRADING_DAYS
+        self.cash += accrued
+        self.interest += accrued
         today = {s: b[session.day] for s, b in self.bars.items() if session.day in b}
         for symbol in sorted(self.positions):  # resting stops gapped through at the open
             pos, bar = self.positions[symbol], today.get(symbol)
@@ -386,6 +399,91 @@ class _Run:
 
 
 @dataclass(frozen=True, slots=True)
+class RealizedGain:
+    day: date
+    amount: Decimal
+    long_term: bool
+
+
+def realized_gains(fills: Sequence[Fill]) -> list[RealizedGain]:
+    """FIFO lots (the demat rule), after slippage and charges; STT is not deductible."""
+    lots: dict[str, deque[tuple[int, date, Decimal]]] = {}
+    out: list[RealizedGain] = []
+    for fill in fills:
+        fees = (fill.cost.total - fill.cost.stt_ctt) / fill.qty
+        queue = lots.setdefault(fill.symbol, deque())
+        if fill.is_buy:
+            queue.append((fill.qty, fill.day, fill.price + fees))
+            continue
+        left, proceeds = fill.qty, fill.price - fees
+        while left:
+            qty, bought, unit = queue.popleft()
+            used = min(qty, left)
+            out.append(RealizedGain(fill.day, (proceeds - unit) * used,
+                                    (fill.day - bought).days > LONG_TERM_DAYS))
+            left -= used
+            if qty > used:
+                queue.appendleft((qty - used, bought, unit))
+    return out
+
+
+def financial_year(day: date) -> int:
+    """Calendar year in which the April-March year starts."""
+    return day.year if day.month >= 4 else day.year - 1
+
+
+class TaxLedger:
+    """Equity capital-gains tax by financial year with set-off and loss carry-forward."""
+
+    def __init__(self) -> None:
+        self._short: list[tuple[int, Decimal]] = []
+        self._long: list[tuple[int, Decimal]] = []
+
+    @staticmethod
+    def _use(losses: list[tuple[int, Decimal]], gain: Decimal) -> Decimal:
+        """Consume carried losses, oldest first; returns the gain left."""
+        while losses and gain > 0:
+            year, loss = losses.pop(0)
+            used = min(loss, gain)
+            gain -= used
+            if loss > used:
+                losses.insert(0, (year, loss - used))
+        return gain
+
+    def assess(self, year: int, short: Decimal, long: Decimal) -> Decimal:
+        self._short = [x for x in self._short if year - x[0] <= LOSS_CARRY_YEARS]
+        self._long = [x for x in self._long if year - x[0] <= LOSS_CARRY_YEARS]
+        if short < 0 < long:  # a short-term loss offsets either kind, a long-term loss only LTCG
+            used = min(-short, long)
+            short, long = short + used, long - used
+        long = self._use(self._long, long)
+        short = self._use(self._short, short)
+        long = self._use(self._short, long)
+        if short < 0:
+            self._short.append((year, -short))
+        if long < 0:
+            self._long.append((year, -long))
+        return (max(short, ZERO) * STCG_RATE
+                + max(long - LTCG_EXEMPTION, ZERO) * LTCG_RATE)
+
+
+def estimate_post_tax(result: SwingResult) -> tuple[Decimal, Decimal]:
+    """(final equity, tax paid). Each year's tax leaves the book at the last session on or before
+    31 March (or the end of data), so it stops compounding; the rest keeps the pre-tax returns."""
+    gains: dict[int, list[Decimal]] = {}
+    for g in realized_gains(result.fills):
+        gains.setdefault(financial_year(g.day), [ZERO, ZERO])[g.long_term] += g.amount
+    closing = {financial_year(day): value for day, value in result.curve}
+    ledger, share, paid = TaxLedger(), ONE, ZERO
+    for year in sorted(closing):
+        short, long = gains.get(year, [ZERO, ZERO])
+        tax = ledger.assess(year, short * share, long * share)
+        share -= tax / closing[year]
+        paid += tax
+    return result.curve[-1][1] * share, paid
+
+
+@dataclass(frozen=True, slots=True)
 class SwingMetrics:
     trades: int
     win_rate: Decimal | None
@@ -405,6 +503,9 @@ class SwingMetrics:
     sortino: Decimal | None
     calmar: Decimal | None
     by_year: dict[int, tuple[Decimal, Decimal]]  # return %, max drawdown % within the year
+    post_tax_cagr_pct: Decimal
+    taxes: Decimal
+    interest: Decimal
 
     @property
     def costs(self) -> Decimal:
@@ -431,6 +532,7 @@ def compute_swing_metrics(result: SwingResult) -> SwingMetrics:
     span = Decimal((result.curve[-1][0] - result.curve[0][0]).days) / DAYS_PER_YEAR
     cagr = ((values[-1] / values[0]) ** (ONE / span) - 1) * 100
     worst = _drawdown_pct(values)
+    after_tax, taxes = estimate_post_tax(result)
     zero = sum((t.zero_cost_pnl for t in trades), ZERO)
     gross = sum((t.gross for t in trades), ZERO)
     charges = sum((t.charges for t in trades), ZERO)
@@ -458,4 +560,7 @@ def compute_swing_metrics(result: SwingResult) -> SwingMetrics:
         sortino=sortino(daily),
         calmar=cagr / worst if worst else None,
         by_year={y: ((v[-1] / v[0] - 1) * 100, _drawdown_pct(v)) for y, v in years.items()},
+        post_tax_cagr_pct=((after_tax / values[0]) ** (ONE / span) - 1) * 100,
+        taxes=taxes,
+        interest=result.interest,
     )
