@@ -1,0 +1,45 @@
+# Every scalar is loaded as text and parsed straight to Decimal (never float).
+# *_percent values are percentages of order value; margin_pct is a fraction.
+brokers:
+  angel_one:
+    NSE_EQUITY_INTRADAY: {flat: "20", percent: "0.1", minimum: "5"}
+    NSE_FUTURES: {flat: "20"}
+    MCX_FUTURES_NON_AGRI: {flat: "20"}
+  zerodha:
+    NSE_EQUITY_INTRADAY: {flat: "20", percent: "0.03"}
+    NSE_FUTURES: {flat: "20", percent: "0.03"}
+    MCX_FUTURES_NON_AGRI: {flat: "20", percent: "0.03"}
+
+sessions:
+  # New MCX entries stop this many minutes before forced square-off.
+  mcx_entry_cutoff_minutes_before_square_off: "10"
+
+statutory:
+  NSE_EQUITY_INTRADAY:
+    stt_ctt_sell_percent: "0.025"
+    exchange_txn_percent: "0.0030699"
+    ipft_percent: "0.0000001"  # Rs 0.01/crore, NSE/FA/73061, from 1 Mar 2026
+    sebi_percent: "0.0001"
+    stamp_buy_percent: "0.003"
+    gst_percent: "18"
+  NSE_FUTURES:
+    stt_ctt_sell_percent: "0.05"
+    exchange_txn_percent: "0.0018299"
+    ipft_percent: "0.0000001"  # Rs 0.01/crore, NSE/FA/73061, from 1 Mar 2026
+    sebi_percent: "0.0001"
+    stamp_buy_percent: "0.002"
+    gst_percent: "18"
+  MCX_FUTURES_NON_AGRI:
+    stt_ctt_sell_percent: "0.01"
+    exchange_txn_percent: "0.00210"
+    ipft_percent: "0"
+    sebi_percent: "0.0001"
+    stamp_buy_percent: "0.002"
+    gst_percent: "18"
+
+instruments:
+  GOLDTEN: {segment: MCX_FUTURES_NON_AGRI, lot_size: "10", quote_unit: "10", tick_size: "1", rupee_per_point: "1", margin_pct: "0.0825"}
+  GOLDM: {segment: MCX_FUTURES_NON_AGRI, lot_size: "100", quote_unit: "10", tick_size: "1", rupee_per_point: "10", margin_pct: "0.0825"}
+  CRUDEOILM: {segment: MCX_FUTURES_NON_AGRI, lot_size: "10", quote_unit: "1", tick_size: "1", rupee_per_point: "10", margin_pct: "0.3425"}
+  SILVERMIC: {segment: MCX_FUTURES_NON_AGRI, lot_size: "1", quote_unit: "1", tick_size: "1", rupee_per_point: "1", margin_pct: "0.1725"}
+  NSE_EQ_GENERIC: {segment: NSE_EQUITY_INTRADAY, lot_size: "1", quote_unit: "1", tick_size: "0.05", rupee_per_point: "1", margin_pct: "0.20"}
